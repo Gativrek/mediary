@@ -3,7 +3,7 @@
 // the disk directly; it asks for things over IPC (see preload.js). When we
 // later migrate JSON -> SQLite -> a real server, only this file changes.
 
-const { app, BrowserWindow, ipcMain, dialog, shell, protocol, net } = require('electron');
+const { app, BrowserWindow, ipcMain, dialog, shell, protocol, net, safeStorage } = require('electron');
 const path = require('node:path');
 const fs = require('node:fs');
 const crypto = require('node:crypto');
@@ -18,22 +18,94 @@ protocol.registerSchemesAsPrivileged([
 // app would orphan the library. Pin it to a fixed location instead.
 app.setPath('userData', path.join(app.getPath('appData'), 'Mediary'));
 
-let dataDir;   // %APPDATA%/medialog/library
-let imagesDir; // %APPDATA%/medialog/library/images
-let dbFile;    // %APPDATA%/medialog/library/library.json
+let dataDir;   // %APPDATA%/Mediary/library
+let imagesDir; // %APPDATA%/Mediary/library/images
+let dbFile;    // %APPDATA%/Mediary/library/library.json
 let library;   // in-memory copy of the database
 let settingsFile;
 let settings;  // { tmdbKey, igdbClientId, igdbClientSecret, igdbToken }
 
 // ---------- storage ----------
 
+// Block the main process briefly without burning the CPU (used between
+// rename retries below). Atomics.wait is a true synchronous sleep.
+function sleepSync(ms) {
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+}
+
+// Rename tmp -> dest, retrying the transient Windows locks (antivirus and the
+// search indexer briefly hold files open, surfacing as EPERM/EBUSY/EACCES).
+// On final failure the tmp file is removed and the error is rethrown, so the
+// caller — and the UI — learns the save did not land on disk.
+function renameWithRetry(tmp, dest) {
+  const transient = new Set(['EPERM', 'EBUSY', 'EACCES']);
+  let delay = 20;
+  for (let attempt = 1; ; attempt++) {
+    try {
+      fs.renameSync(tmp, dest);
+      return;
+    } catch (err) {
+      if (attempt >= 5 || !transient.has(err.code)) {
+        try { fs.rmSync(tmp, { force: true }); } catch { /* best effort */ }
+        throw err;
+      }
+      sleepSync(delay);
+      delay *= 3;   // 20, 60, 180, 540 ms
+    }
+  }
+}
+
+// A library file exists but could not be read or parsed. Starting empty and
+// then saving would overwrite the user's real data, so preserve the bad file,
+// point them at their newest backup, and quit WITHOUT writing anything.
+function bailOnCorruptLibrary(err) {
+  let corruptCopy = '(could not copy the file)';
+  try {
+    const dest = dbFile + '.corrupt-' + new Date().toISOString().replace(/[:.]/g, '-');
+    fs.copyFileSync(dbFile, dest);
+    corruptCopy = dest;
+  } catch { /* leave the placeholder */ }
+
+  let newestBackup = '(no backups found)';
+  try {
+    const backupsDir = path.join(dataDir, 'backups');
+    const files = fs.readdirSync(backupsDir)
+      .filter((f) => f.startsWith('library-') && f.endsWith('.json'))
+      .sort();   // ISO timestamps sort chronologically
+    if (files.length) newestBackup = path.join(backupsDir, files[files.length - 1]);
+  } catch { /* leave the placeholder */ }
+
+  dialog.showErrorBox(
+    'Mediary — your library could not be read',
+    'Mediary stopped before it could overwrite your library file, because that '
+    + 'file could not be read.\n\n'
+    + 'The unreadable file was copied to:\n' + corruptCopy + '\n\n'
+    + 'Your newest automatic backup is:\n' + newestBackup + '\n\n'
+    + 'To recover: close this, replace library.json with a backup from the '
+    + 'backups folder, and reopen Mediary.\n\n'
+    + 'Details: ' + (err && err.message ? err.message : String(err)),
+  );
+  app.exit(1);   // hard exit — never reaches any save path
+}
+
+// ENOENT means "no library yet" (genuine first run). Any other read error, or
+// a parse failure on a file that exists, is corruption — never start empty
+// over it (see bailOnCorruptLibrary). Returns null only after triggering exit.
 function loadLibrary() {
+  let raw;
+  try {
+    raw = fs.readFileSync(dbFile, 'utf8');
+  } catch (err) {
+    if (err.code === 'ENOENT') return { version: 1, media: [], logs: [], lists: [] };
+    bailOnCorruptLibrary(err);
+    return null;
+  }
   let lib;
   try {
-    lib = JSON.parse(fs.readFileSync(dbFile, 'utf8'));
-  } catch {
-    // First run (or unreadable file): start with an empty library.
-    lib = { version: 1, media: [], logs: [] };
+    lib = JSON.parse(raw);
+  } catch (err) {
+    bailOnCorruptLibrary(err);
+    return null;
   }
   // Ensure newer fields exist for libraries created by older versions.
   if (!Array.isArray(lib.lists)) lib.lists = [];
@@ -45,13 +117,14 @@ function saveLibrary() {
   // destroy the existing library this way.
   const tmp = dbFile + '.tmp';
   fs.writeFileSync(tmp, JSON.stringify(library, null, 2));
-  fs.renameSync(tmp, dbFile);
+  renameWithRetry(tmp, dbFile);
 }
 
-const BACKUP_KEEP = 10;
-
-// On launch, snapshot the current library into backups/ and keep the most
-// recent BACKUP_KEEP. Insurance against a bad edit or a corrupted write.
+// On launch, snapshot the current library into backups/, then prune on a
+// schedule that survives time, not just launch count: the newest 5 snapshots,
+// plus the newest of each of the last 7 days, plus the newest of each of the
+// last 4 weeks. So a dozen launches in one afternoon can't rotate out last
+// week's good copy. Insurance against a bad edit or a corrupted write.
 function backupLibrary() {
   if (!fs.existsSync(dbFile)) return;   // nothing to back up yet (first run)
   const backupsDir = path.join(dataDir, 'backups');
@@ -62,15 +135,45 @@ function backupLibrary() {
     fs.copyFileSync(dbFile, path.join(backupsDir, `library-${stamp}.json`));
   } catch { /* a failed backup must never block startup */ }
 
-  // Prune oldest beyond the keep limit.
+  pruneBackups(backupsDir);
+}
+
+function pruneBackups(backupsDir) {
+  let entries;
   try {
-    const files = fs.readdirSync(backupsDir)
+    entries = fs.readdirSync(backupsDir)
       .filter((f) => f.startsWith('library-') && f.endsWith('.json'))
-      .sort();   // ISO timestamps sort chronologically
-    for (const f of files.slice(0, Math.max(0, files.length - BACKUP_KEEP))) {
-      fs.rmSync(path.join(backupsDir, f), { force: true });
-    }
-  } catch { /* pruning is best-effort */ }
+      .map((f) => ({ f, t: fs.statSync(path.join(backupsDir, f)).mtimeMs }))
+      .sort((a, b) => b.t - a.t);   // newest first
+  } catch { return; }   // pruning is best-effort
+
+  const DAY = 86400000;
+  const now = Date.now();
+  const keep = new Set();
+
+  // The newest 5, regardless of age.
+  entries.slice(0, 5).forEach((e) => keep.add(e.f));
+
+  // The newest of each of the last 7 calendar days.
+  const seenDay = new Set();
+  for (const e of entries) {
+    if (now - e.t > 7 * DAY) break;
+    const k = new Date(e.t).toISOString().slice(0, 10);
+    if (!seenDay.has(k)) { seenDay.add(k); keep.add(e.f); }
+  }
+
+  // The newest of each of the last 4 weeks.
+  const seenWeek = new Set();
+  for (const e of entries) {
+    if (now - e.t > 28 * DAY) break;
+    const k = Math.floor(e.t / (7 * DAY));
+    if (!seenWeek.has(k)) { seenWeek.add(k); keep.add(e.f); }
+  }
+
+  for (const e of entries) {
+    if (keep.has(e.f)) continue;
+    try { fs.rmSync(path.join(backupsDir, e.f), { force: true }); } catch { /* best effort */ }
+  }
 }
 
 // ---------- window ----------
@@ -86,6 +189,12 @@ function createWindow() {
     icon: path.join(__dirname, 'renderer', 'icon.png'),
     webPreferences: {
       preload: path.join(__dirname, 'preload.js'),
+      // Set the security boundaries explicitly rather than relying on
+      // Electron's defaults. The renderer reaches the disk only through the
+      // IPC whitelist in preload.js, which works under the sandbox.
+      contextIsolation: true,
+      sandbox: true,
+      nodeIntegration: false,
     },
   });
 
@@ -126,8 +235,12 @@ app.whenReady().then(() => {
 
   fs.mkdirSync(imagesDir, { recursive: true });
   dbFile = path.join(dataDir, 'library.json');
-  backupLibrary();
+
+  // Load FIRST: a corrupt library quits here (inside loadLibrary) before we
+  // snapshot or touch anything, so the bad file and every backup survive.
   library = loadLibrary();
+  if (!library) return;   // bailOnCorruptLibrary already called app.exit
+  backupLibrary();
 
   settingsFile = path.join(app.getPath('userData'), 'settings.json');
   loadSettings();
@@ -251,8 +364,11 @@ ipcMain.handle('image:pick', async () => {
 
 ipcMain.handle('data:export', async () => {
   const result = await dialog.showSaveDialog({
-    title: 'Export library',
-    defaultPath: 'medialog-export.json',
+    title: 'Export library (JSON only — cover images are not included)',
+    message: 'Exports the text of your library as JSON. Cover images are NOT '
+      + 'included, so this is not a full backup — for that, use "Open data '
+      + 'folder" and copy the whole folder.',
+    defaultPath: 'mediary-export.json',
     filters: [{ name: 'JSON', extensions: ['json'] }],
   });
   if (result.canceled || !result.filePath) return false;
@@ -314,26 +430,80 @@ ipcMain.handle('data:openFolder', () => shell.openPath(dataDir));
 
 // ---------- settings (API keys for autofill) ----------
 
-// Load settings from disk. If the file exists but can't be parsed (e.g. a
-// half-written file from a past crash or race), back it up before falling
-// back to empty — so valid keys are never silently destroyed.
+// Secret fields encrypted at rest via the OS keystore (Electron safeStorage).
+// igdbClientId is a public identifier, so it stays plain. The cached IGDB
+// token is encrypted too (handled separately, since it lives inside an object).
+const SECRET_FIELDS = ['tmdbKey', 'igdbClientSecret'];
+const ENC_PREFIX = 'enc:v1:';
+
+// In memory, `settings` always holds PLAIN text, so every caller below is
+// unchanged; encryption happens only at the disk boundary here.
+function encField(value) {
+  if (!value || !safeStorage.isEncryptionAvailable()) return value;
+  try { return ENC_PREFIX + safeStorage.encryptString(value).toString('base64'); }
+  catch { return value; }
+}
+function decField(value) {
+  if (typeof value !== 'string' || !value.startsWith(ENC_PREFIX)) return value; // legacy plain text
+  return safeStorage.decryptString(Buffer.from(value.slice(ENC_PREFIX.length), 'base64'));
+}
+
+// Load settings from disk and decrypt secrets into plain text in memory. If
+// the file exists but can't be parsed (e.g. a half-written file from a past
+// crash), back it up before falling back to empty — so valid keys are never
+// silently destroyed. Legacy plain-text secrets are migrated to encrypted
+// on first load (decField is a no-op on them).
 function loadSettings() {
+  let raw;
   try {
-    settings = JSON.parse(fs.readFileSync(settingsFile, 'utf8'));
+    raw = JSON.parse(fs.readFileSync(settingsFile, 'utf8'));
   } catch (err) {
     if (fs.existsSync(settingsFile)) {
       try { fs.copyFileSync(settingsFile, settingsFile + '.corrupt-' + Date.now()); } catch {}
     }
     settings = {};
+    return;
+  }
+
+  // Decrypt in place. A value that won't decrypt (e.g. created under another
+  // OS user) is dropped so the user simply re-enters it, rather than crashing.
+  for (const f of SECRET_FIELDS) {
+    if (raw[f]) { try { raw[f] = decField(raw[f]); } catch { raw[f] = ''; } }
+  }
+  if (raw.igdbToken && raw.igdbToken.token) {
+    try { raw.igdbToken = { ...raw.igdbToken, token: decField(raw.igdbToken.token) }; }
+    catch { delete raw.igdbToken; }
+  }
+  settings = raw;
+
+  // One-time migration: re-save so plain-text secrets become encrypted at rest.
+  const hasSecret = settings.tmdbKey || settings.igdbClientSecret
+    || (settings.igdbToken && settings.igdbToken.token);
+  if (!settings.secretsEncrypted && safeStorage.isEncryptionAvailable() && hasSecret) {
+    try { saveSettings(); } catch { /* best effort; retried on next save */ }
   }
 }
 
-// Atomic write (temp + rename), same as the library, so a read happening
-// during a write can never see a half-written settings file.
+// Atomic write (temp + rename, with retry), same as the library, so a read
+// during a write can never see a half-written file. Secrets are encrypted on
+// the way out; the in-memory `settings` stays plain.
 function saveSettings() {
+  const onDisk = { ...settings };
+  if (safeStorage.isEncryptionAvailable()) {
+    for (const f of SECRET_FIELDS) {
+      if (onDisk[f]) onDisk[f] = encField(onDisk[f]);
+    }
+    if (onDisk.igdbToken && onDisk.igdbToken.token) {
+      onDisk.igdbToken = { ...onDisk.igdbToken, token: encField(onDisk.igdbToken.token) };
+    }
+    onDisk.secretsEncrypted = true;
+  } else {
+    onDisk.secretsEncrypted = false;
+    console.warn('[Mediary] OS encryption unavailable — storing API secrets as plain text.');
+  }
   const tmp = settingsFile + '.tmp';
-  fs.writeFileSync(tmp, JSON.stringify(settings, null, 2));
-  fs.renameSync(tmp, settingsFile);
+  fs.writeFileSync(tmp, JSON.stringify(onDisk, null, 2));
+  renameWithRetry(tmp, settingsFile);
 }
 
 ipcMain.handle('settings:get', () => {
