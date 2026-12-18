@@ -49,6 +49,21 @@ function toast(message, type = 'info') {
   }, 3200);
 }
 
+// Guard a write (save/delete) IPC call. The main process now surfaces a
+// failed disk write as a rejected promise instead of swallowing it; wrap each
+// call here so a failure shows a visible toast and the caller can bail out of
+// its success path (close dialog / refresh) instead of pretending it saved.
+const WRITE_FAILED = Symbol('write-failed');
+async function write(promise) {
+  try {
+    return await promise;
+  } catch (err) {
+    console.error('Mediary: save failed —', err);
+    toast("Couldn't save. Your change is not on disk yet.", 'error');
+    return WRITE_FAILED;
+  }
+}
+
 // Escape user text before putting it into innerHTML.
 const esc = (s) => (s ?? '').toString().replace(/[&<>"']/g,
   (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -454,24 +469,25 @@ async function saveEntry() {
   const title = $('#f-title').value.trim();
   if (!title) { toast('Title is required.', 'error'); return; }
 
-  const media = await window.api.saveMedia({
+  const media = await write(window.api.saveMedia({
     id: editingMediaId || null,
     title,
     type: $('#f-type').value,
     releaseYear: parseInt($('#f-year').value, 10) || null,
     coverImage: entryCover,
     tags: entryTags,
-  });
+  }));
+  if (media === WRITE_FAILED) return;
 
   if (!editingMediaId) {
-    await window.api.saveLog({
+    if (await write(window.api.saveLog({
       mediaId: media.id,
       dateConsumed: $('#f-date').value || null,
       status: $('#f-status').value,
       rating: entryRating.get(),
       review: $('#f-review').value.trim(),
       videoUrl: $('#f-video').value.trim() || null,
-    });
+    })) === WRITE_FAILED) return;
   }
 
   $('#entry-dialog').close();
@@ -567,7 +583,7 @@ function openLogDialog(logId) {
 
 async function saveLogFromDialog() {
   const existing = editingLogId ? lib.logs.find((l) => l.id === editingLogId) : null;
-  await window.api.saveLog({
+  if (await write(window.api.saveLog({
     ...(existing || {}),
     id: editingLogId || null,
     mediaId: existing ? existing.mediaId : currentMediaId,
@@ -576,7 +592,7 @@ async function saveLogFromDialog() {
     rating: logRating.get(),
     review: $('#l-review').value.trim(),
     videoUrl: $('#l-video').value.trim() || null,
-  });
+  })) === WRITE_FAILED) return;
 
   $('#log-dialog').close();
   await refresh();
@@ -784,7 +800,7 @@ function renderListsManager() {
 async function createListFromInput() {
   const name = $('#list-new-name').value.trim();
   if (!name) return;
-  await window.api.saveList({ name, description: $('#list-new-desc').value.trim() });
+  if (await write(window.api.saveList({ name, description: $('#list-new-desc').value.trim() })) === WRITE_FAILED) return;
   $('#list-new-name').value = '';
   $('#list-new-desc').value = '';
   await refresh();
@@ -811,7 +827,7 @@ async function commitListEdit(row, list) {
   const name = row.querySelector('.le-name').value.trim();
   const description = row.querySelector('.le-desc').value.trim();
   if (name) {
-    await window.api.saveList({ ...list, name, description });
+    if (await write(window.api.saveList({ ...list, name, description })) === WRITE_FAILED) return;
     await refresh();
   }
   renderListsManager();
@@ -824,7 +840,7 @@ async function toggleListMembership(listId, mediaId) {
   const items = list.items.includes(mediaId)
     ? list.items.filter((id) => id !== mediaId)
     : [...list.items, mediaId];
-  await window.api.saveList({ ...list, items });
+  if (await write(window.api.saveList({ ...list, items })) === WRITE_FAILED) return;
   await refresh();
 }
 
@@ -875,7 +891,9 @@ $('#f-tags').addEventListener('click', (e) => {
 
 $('#btn-add').addEventListener('click', () => openEntryDialog(null));
 $('#btn-export').addEventListener('click', async () => {
-  if (await window.api.exportData()) toast('Library exported.', 'success');
+  if (await window.api.exportData()) {
+    toast('Exported (text only — cover images aren’t included; use Open data folder for a full backup).', 'success');
+  }
 });
 $('#btn-import').addEventListener('click', async () => {
   const r = await window.api.importData();
@@ -915,7 +933,7 @@ $('#lists-list').addEventListener('click', async (e) => {
   else if (e.target.classList.contains('list-delete-btn')) {
     if (confirm(`Delete the list “${list.name}”? (Your entries are not deleted.)`)) {
       if (currentListId === list.id) currentListId = null;
-      await window.api.deleteList(list.id);
+      if (await write(window.api.deleteList(list.id)) === WRITE_FAILED) return;
       await refresh();
       renderListsManager();
     }
@@ -970,7 +988,7 @@ $('#grid').addEventListener('drop', async (e) => {
   const at = items.indexOf(target.dataset.id);
   items.splice(at, 0, dragMediaId);   // insert before the drop target
   dragMediaId = null;
-  await window.api.saveList({ ...list, items });
+  if (await write(window.api.saveList({ ...list, items })) === WRITE_FAILED) return;
   await refresh();
 });
 
@@ -988,7 +1006,7 @@ $('#detail-content').addEventListener('click', async (e) => {
   if (t.id === 'btn-add-log') openLogDialog(null);
   if (t.closest('#btn-fav-media')) {
     const m = lib.media.find((x) => x.id === currentMediaId);
-    await window.api.saveMedia({ ...m, favorite: !m.favorite });
+    if (await write(window.api.saveMedia({ ...m, favorite: !m.favorite })) === WRITE_FAILED) return;
     await refresh();
     renderDetail();
     return;
@@ -996,7 +1014,7 @@ $('#detail-content').addEventListener('click', async (e) => {
   if (t.id === 'btn-edit-media') openEntryDialog(currentMediaId);
   if (t.id === 'btn-delete-media') {
     if (confirm('Delete this entry and all of its logs?')) {
-      await window.api.deleteMedia(currentMediaId);
+      if (await write(window.api.deleteMedia(currentMediaId)) === WRITE_FAILED) return;
       $('#detail-dialog').close();
       await refresh();
     }
@@ -1005,7 +1023,7 @@ $('#detail-content').addEventListener('click', async (e) => {
   if (logEl && t.classList.contains('log-edit')) openLogDialog(logEl.dataset.logId);
   if (logEl && t.classList.contains('log-delete')) {
     if (confirm('Delete this log?')) {
-      await window.api.deleteLog(logEl.dataset.logId);
+      if (await write(window.api.deleteLog(logEl.dataset.logId)) === WRITE_FAILED) return;
       await refresh();
       renderDetail();
     }
@@ -1041,11 +1059,11 @@ $('#btn-settings').addEventListener('click', async () => {
 });
 $('#settings-cancel').addEventListener('click', () => $('#settings-dialog').close());
 $('#settings-save').addEventListener('click', async () => {
-  await window.api.saveSettings({
+  if (await write(window.api.saveSettings({
     tmdbKey: $('#s-tmdb').value.trim(),
     igdbClientId: $('#s-igdb-id').value.trim(),
     igdbClientSecret: $('#s-igdb-secret').value.trim(),
-  });
+  })) === WRITE_FAILED) return;
   $('#settings-dialog').close();
 });
 

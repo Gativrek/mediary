@@ -21,7 +21,8 @@ data stays on your machine in a single JSON file.
   IGDB (games), Open Library (books) and iTunes (music)
 - **Tags, favorites, and ordered lists** (drag to reorder)
 - **Search, filter and sort**; a **stats dashboard**; **export / import**
-- **Automatic local backups** on every launch
+- **Automatic local backups** on every launch, with time-based retention
+- **API keys encrypted at rest** via the OS keystore
 - A glass, Steam-style library UI
 
 ## Screenshots
@@ -55,12 +56,20 @@ MediaLog name is migrated there automatically on first launch):
 - `library.json` — all media items and logs
 - `images\` — cover images, copied in when you pick them
 
-The **Data folder** button in the app opens this folder. Back it up by copying
-it anywhere; **Export** saves a standalone JSON snapshot.
+The **Data folder** button in the app opens this folder. For a **full backup**,
+copy the whole folder anywhere — that is the only copy that includes your cover
+images.
 
-On every launch the app also snapshots `library.json` into `library\backups\`,
-keeping the 10 most recent. If a library ever gets corrupted or you make a
-change you regret, copy a backup back over `library.json`.
+**Export** saves a standalone JSON snapshot of your library *text only*. It does
+**not** include cover images, so an export is not a full backup — use the data
+folder for that.
+
+On every launch the app also snapshots `library.json` into `library\backups\`.
+Old snapshots are pruned on a schedule that keeps the newest 5, plus one per day
+for the last week and one per week for the last month — so a corrupt write can't
+rotate out an older good copy within a few launches. If the library ever gets
+corrupted, Mediary refuses to start (rather than overwrite it) and tells you
+which backup to restore; copy that backup over `library.json` and reopen.
 
 **Import** merges another export back in: new titles and logs are added, and
 anything already present (matched by id) is skipped — it never deletes or
